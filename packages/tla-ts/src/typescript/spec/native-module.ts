@@ -47,9 +47,15 @@ LTruthy(v) == IF IsLComposite(v) THEN TRUE ELSE ToBooleanValue(v)
 LNot(v) == IF v.type = "bail" THEN v ELSE Bool(~LTruthy(v))
 LValue(r) == IF r.type = "bail" THEN r ELSE r.v
 LNumber(v) == v.type = "number"
+LObjectProtoKeys == {
+  N("constructor"), N("toString"), N("valueOf"), N("hasOwnProperty"),
+  N("isPrototypeOf"), N("propertyIsEnumerable"), N("toLocaleString"),
+  N("__proto__"), N("__defineGetter__"), N("__defineSetter__"),
+  N("__lookupGetter__"), N("__lookupSetter__")
+}
 \* [[Get]] of an own data property, an array's length, and the size of a Set or a Map.
 LGet(v, k) ==
-  CASE v.type = "lobject" -> IF k \in DOMAIN v.vals THEN v.vals[k] ELSE LBail
+  CASE v.type = "lobject" -> IF k \in DOMAIN v.vals THEN v.vals[k] ELSE IF k \in LObjectProtoKeys THEN LBail ELSE Undefined
     [] v.type = "larray" /\ k = N("length") -> IntV(Len(v.elems))
     [] v.type = "lset" /\ k = N("size") -> IntV(Len(v.elems))
     [] v.type = "lmap" /\ k = N("size") -> IntV(Len(v.keys))
@@ -57,7 +63,7 @@ LGet(v, k) ==
 LIsIndex(v, i, n) == i.type = "number" /\ i.value.k = "int" /\ i.value.i >= 0 /\ i.value.i < n
 LIndex(v, i) ==
   CASE v.type = "larray" /\ LIsIndex(v, i, Len(v.elems)) -> v.elems[i.value.i + 1]
-    [] v.type = "lobject" /\ i.type = "string" -> IF i.value \in DOMAIN v.vals THEN v.vals[i.value] ELSE LBail
+    [] v.type = "lobject" /\ i.type = "string" -> IF i.value \in DOMAIN v.vals THEN v.vals[i.value] ELSE IF i.value \in LObjectProtoKeys THEN LBail ELSE Undefined
     [] OTHER -> LBail
 LArith(op, a, b) ==
   IF LNumber(a) /\ LNumber(b) THEN Num(NumberOperation(a.value, op, b.value))
@@ -107,6 +113,14 @@ LAssign(c, k, v) ==
     [] c.type = "larray" /\ LIsIndex(c, k, Len(c.elems) + 1) ->
          IF k.value.i = Len(c.elems) THEN [c EXCEPT !.elems = Append(@, v)] ELSE [c EXCEPT !.elems[k.value.i + 1] = v]
     [] OTHER -> LBail
+LDelete(c, k) ==
+  IF c.type = "lobject" /\ k.type = "string" THEN
+    IF k.value \notin DOMAIN c.vals THEN [c |-> c, v |-> True]
+    ELSE [c |-> [type |-> "lobject",
+                 keys |-> SelectSeq(c.keys, LAMBDA key : key # k.value),
+                 vals |-> [key \in (DOMAIN c.vals \ {k.value}) |-> c.vals[key]]],
+          v |-> True]
+  ELSE [c |-> LBail, v |-> LBail]
 \* Whether a method takes its argument at an index as a composite: push its elements, a Map's set
 \* its value and a Set's add its element where the lowering knows the composite just made, which
 \* the collection then owns, and is distinct from every element it holds.
@@ -233,8 +247,41 @@ LKeys(v) ==
     [] OTHER -> LBail
 \* A Math function of one Number, which ToNumber gives back as it is.
 LMath(m, a) == IF LNumber(a) THEN Num(MathOf(m, a.value)) ELSE LBail
-\* Object.values of an ordinary object: its data properties' values in its keys' order.
+\* Object.values and Object.keys of an ordinary object.
 LObjectValues(o) == IF o.type = "lobject" THEN LArray([i \in DOMAIN o.keys |-> o.vals[o.keys[i]]]) ELSE LBail
+LObjectKeys(o) ==
+  IF o.type = "lobject" /\ ~\E i \in DOMAIN o.keys : IsArrayIndexUnits(o.keys[i])
+  THEN LArray([i \in DOMAIN o.keys |-> Str(o.keys[i])])
+  ELSE LBail
+LForOf(c, F(_)) ==
+  IF c.type \in {"larray", "lset"} THEN
+    LET RECURSIVE step(_)
+        step(i) ==
+          IF i > Len(c.elems) THEN [type |-> "next"]
+          ELSE LET r == F(c.elems[i]) IN
+               IF r.type \in {"next", "continue"} THEN step(i + 1) ELSE r
+    IN step(1)
+  ELSE LBail
+LForRange(start, bound, stepAmt, isInclusive, F(_)) ==
+  IF start.type = "number" /\ start.value.k = "int" /\
+     bound.type = "number" /\ bound.value.k = "int" /\
+     stepAmt > 0 /\ start.value.i >= -IntLimit /\ bound.value.i < IntLimit - stepAmt
+  THEN LET stop == IF isInclusive THEN bound.value.i ELSE bound.value.i - 1
+           RECURSIVE loop(_)
+           loop(i) ==
+             IF i > stop THEN [type |-> "next"]
+             ELSE LET r == F(IntV(i)) IN
+                  IF r.type \in {"next", "continue"} THEN loop(i + stepAmt) ELSE r
+       IN loop(start.value.i)
+  ELSE LBail
+LReduce(c, init, F(_, _, _)) ==
+  IF c.type # "larray" \/ init.type = "bail" THEN LBail
+  ELSE LET RECURSIVE loop(_, _)
+           loop(i, acc) ==
+             IF acc.type = "bail" THEN LBail
+             ELSE IF i > Len(c.elems) THEN acc
+             ELSE loop(i + 1, F(acc, c.elems[i], IntV(i - 1)))
+       IN loop(1, init)
 \* Whether a Set's or an array's elements are all primitives, which SameValueZero compares as they are.
 LPrimitives(v) == \A i \in DOMAIN v.elems : ~IsLComposite(v.elems[i])
 LSet(list) == [type |-> "lset", elems |-> list]

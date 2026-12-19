@@ -73,6 +73,8 @@ interface Shapes {
   value: Shape;
   type: Shape;
   array: Shape;
+  object: Shape;
+  result: Shape;
   ok: Shape;
   completion: Shape;
   descriptor: Shape;
@@ -83,6 +85,8 @@ const createShapes = (): Shapes => ({
   value: createShape(["type", "value"]),
   type: createShape(["type"]),
   array: createShape(["type", "elems"]),
+  object: createShape(["type", "keys", "vals"]),
+  result: createShape(["c", "v"]),
   ok: createShape(["s", "c"]),
   completion: createShape(["type", "value", "target"]),
   descriptor: createShape(["value", "writable", "get", "set", "enumerable", "configurable"]),
@@ -97,6 +101,9 @@ const createNegativeZero = (shapes: Shapes) =>
   createNumber(shapes, shapes.number(["nzero", true, 0, createTuple([]), 0]));
 const createBool = (shapes: Shapes, isTrue: boolean) => shapes.value(["boolean", isTrue]);
 const createBail = (shapes: Shapes) => shapes.type(["bail"]);
+const createUndefined = (shapes: Shapes) => shapes.type(["undefined"]);
+const createNext = (shapes: Shapes) => shapes.type(["next"]);
+const createString = (shapes: Shapes, units: Value) => shapes.value(["string", units]);
 const createArray = (shapes: Shapes, elements: Value[]) =>
   elements.some((element) => getType(element) === undefined)
     ? undefined
@@ -140,10 +147,33 @@ const getTruth = (value: Value) => {
 
 const getTruthy = (value: Value) => (COMPOSITES.has(getType(value) ?? "") ? true : getTruth(value));
 
+const OBJECT_PROTO_KEYS = new Set([
+  "constructor",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+  "__proto__",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+]);
+
+const isArrayIndexText = (text: string) =>
+  /^(?:0|[1-9][0-9]*)$/.test(text) && Number(text) < 2 ** 32 - 1;
+
 const getProperty = (shapes: Shapes, object: Value, key: Value) => {
   const values = getField(object, FIELDS.vals);
   if (!isFunctionValue(values)) return undefined;
-  return getEntry(values, key) ?? createBail(shapes);
+  const entry = getEntry(values, key);
+  if (entry !== undefined) return entry;
+  const text = decodeValueUnits(key);
+  return text === undefined || OBJECT_PROTO_KEYS.has(text)
+    ? createBail(shapes)
+    : createUndefined(shapes);
 };
 
 const setProperty = (object: Value, key: Value, value: Value) =>
@@ -930,6 +960,135 @@ const createJsTlaNativeOperators = (callReplaced: CallReplaced): Builtin[] => {
             shapes,
             elements.filter((_value, index) => truths[index]),
           );
+    }),
+    defineValues("LObjectValues", 1, (args) => {
+      const type = getType(args[0]);
+      if (type === undefined) return undefined;
+      if (type !== "lobject") return createBail(shapes);
+      const keys = getList(getField(args[0], FIELDS.keys));
+      const values = getField(args[0], FIELDS.vals);
+      if (keys === undefined || !isFunctionValue(values)) return undefined;
+      const entries: Value[] = [];
+      for (let index = 0; index < keys.length; index++) {
+        const entry = getEntry(values, keys[index]);
+        if (entry === undefined) return undefined;
+        entries.push(entry);
+      }
+      return createArray(shapes, entries);
+    }),
+    defineValues("LObjectKeys", 1, (args) => {
+      const type = getType(args[0]);
+      if (type === undefined) return undefined;
+      if (type !== "lobject") return createBail(shapes);
+      const keys = getList(getField(args[0], FIELDS.keys));
+      if (keys === undefined) return undefined;
+      const strings: Value[] = [];
+      for (let index = 0; index < keys.length; index++) {
+        const text = decodeValueUnits(keys[index]);
+        if (text === undefined) return undefined;
+        if (isArrayIndexText(text)) return createBail(shapes);
+        strings.push(createString(shapes, keys[index]));
+      }
+      return createArray(shapes, strings);
+    }),
+    define("LForOf", 2, (args) => {
+      const callback = args[1];
+      if (isOperator(args[0]) || !isOperator(callback)) return undefined;
+      const type = getType(args[0]);
+      if (type === undefined) return undefined;
+      if (type !== "larray" && type !== "lset") return createBail(shapes);
+      const elements = getList(getField(args[0], FIELDS.elems));
+      if (elements === undefined) return undefined;
+      for (let index = 0; index < elements.length; index++) {
+        const stepResult = callback.call([elements[index]]);
+        const resultType = getType(stepResult);
+        if (resultType !== "next" && resultType !== "continue") return stepResult;
+      }
+      return createNext(shapes);
+    }),
+    define("LForRange", 5, (args) => {
+      const callback = args[4];
+      if (
+        isOperator(args[0]) ||
+        isOperator(args[1]) ||
+        isOperator(args[2]) ||
+        isOperator(args[3]) ||
+        !isOperator(callback)
+      ) {
+        return undefined;
+      }
+      const start = getInt(args[0]);
+      const bound = getInt(args[1]);
+      const step = args[2];
+      const isInclusive = args[3];
+      if (
+        start === undefined ||
+        bound === undefined ||
+        typeof step !== "number" ||
+        typeof isInclusive !== "boolean"
+      ) {
+        return getType(args[0]) === undefined || getType(args[1]) === undefined
+          ? undefined
+          : createBail(shapes);
+      }
+      if (step <= 0 || start < -INT_LIMIT || bound >= INT_LIMIT - step) {
+        return createBail(shapes);
+      }
+      const stop = isInclusive ? bound : bound - 1;
+      for (let current = start; current <= stop; current += step) {
+        const stepResult = callback.call([createInt(shapes, current)]);
+        const resultType = getType(stepResult);
+        if (resultType !== "next" && resultType !== "continue") return stepResult;
+      }
+      return createNext(shapes);
+    }),
+    defineValues("LDelete", 2, (args) => {
+      const type = getType(args[0]);
+      const keyType = getType(args[1]);
+      if (type === undefined || keyType === undefined) return undefined;
+      if (type !== "lobject" || keyType !== "string") {
+        const bail = createBail(shapes);
+        return shapes.result([bail, bail]);
+      }
+      const key = getField(args[1], FIELDS.value);
+      const keys = getList(getField(args[0], FIELDS.keys));
+      const values = getField(args[0], FIELDS.vals);
+      if (key === undefined || keys === undefined || !isFunctionValue(values)) return undefined;
+      if (!hasKey(values, key)) return shapes.result([args[0], createBool(shapes, true)]);
+      const keptKeys: Value[] = [];
+      for (let index = 0; index < keys.length; index++) {
+        if (!valuesEqual(keys[index], key)) keptKeys.push(keys[index]);
+      }
+      const keptDomain: Value[] = [];
+      const keptRange: Value[] = [];
+      for (let index = 0; index < values.domain.length; index++) {
+        if (!valuesEqual(values.domain[index], key)) {
+          keptDomain.push(values.domain[index]);
+          keptRange.push(values.range[index]);
+        }
+      }
+      const updated = shapes.object([
+        "lobject",
+        createTuple(keptKeys),
+        createSortedFunction(keptDomain, keptRange),
+      ]);
+      return shapes.result([updated, createBool(shapes, true)]);
+    }),
+    define("LReduce", 3, (args) => {
+      const callback = args[2];
+      if (isOperator(args[0]) || isOperator(args[1]) || !isOperator(callback)) return undefined;
+      const type = getType(args[0]);
+      const initType = getType(args[1]);
+      if (type === undefined || initType === undefined) return undefined;
+      if (type !== "larray" || initType === "bail") return createBail(shapes);
+      const elements = getList(getField(args[0], FIELDS.elems));
+      if (elements === undefined) return undefined;
+      let accumulator: Value = args[1];
+      for (let index = 0; index < elements.length; index++) {
+        accumulator = callback.call([accumulator, elements[index], createInt(shapes, index)]);
+        if (getType(accumulator) === "bail") return createBail(shapes);
+      }
+      return accumulator;
     }),
   ];
 };

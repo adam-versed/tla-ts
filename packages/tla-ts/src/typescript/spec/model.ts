@@ -56,6 +56,13 @@ interface JsTlaModel extends JsTlaSpec {
   serviceVariables: ServiceVariables | undefined;
 }
 
+const hasAsyncSyntax = (node: ts.Node): boolean =>
+  hasModifier(node, ts.SyntaxKind.AsyncKeyword) ||
+  ts.isAwaitExpression(node) ||
+  (ts.isIdentifier(node) &&
+    (node.text === "Promise" || node.text === "then" || node.text === "setTimeout")) ||
+  (ts.forEachChild(node, hasAsyncSyntax) ?? false);
+
 const ENDLESS_STEPS = 20;
 
 const DEFAULT_CALLS = 2;
@@ -1903,7 +1910,7 @@ const planModel = (
       : [],
   );
   const isStateless = module.variables.length === 0 && actions.length === 0 && !isMounting;
-  const isAsync = /\b(?:async|Promise|then|setTimeout)\b/.test(text);
+  const isAsync = hasAsyncSyntax(file);
   const isRenamed = today.variables.some((stateVariable) => bindings.has(stateVariable.name));
   const lowered =
     isAsync ||

@@ -14,12 +14,16 @@ const {
   isBindingElement,
   isBlock,
   isCallExpression,
+  isComputedPropertyName,
   isConditionalExpression,
+  isContinueStatement,
   isDeleteExpression,
   isDoStatement,
   isElementAccessExpression,
   isEmptyStatement,
   isExpressionStatement,
+  isForOfStatement,
+  isForStatement,
   isFunctionDeclaration,
   isFunctionExpression,
   isFunctionLike,
@@ -47,6 +51,7 @@ const {
   isTypeAssertionExpression,
   isTypeOfExpression,
   isVariableDeclaration,
+  isVariableDeclarationList,
   isVariableStatement,
   isWhileStatement,
 } = ts;
@@ -206,6 +211,7 @@ interface Scope {
   body: ts.Node;
   fresh: ReadonlySet<string>;
   fields?: ReadonlyMap<string, ReadonlyMap<string, string>>;
+  onContinue?: string;
 }
 
 interface Value {
@@ -656,16 +662,68 @@ export const getNativeFunctions = (
       isIdentifier(node.expression.expression) &&
       node.expression.expression.text === "Object" &&
       isRealmGlobal("Object", scope) &&
-      node.expression.name.text === "values" &&
+      (node.expression.name.text === "values" || node.expression.name.text === "keys") &&
       node.arguments.length === 1
     ) {
       const object = compileExpression(node.arguments[0], scope);
+      const isKeys = node.expression.name.text === "keys";
       return object === undefined
         ? undefined
-        : { text: `LObjectValues(${object.text})`, isFresh: false };
+        : {
+            text: `${isKeys ? "LObjectKeys" : "LObjectValues"}(${object.text})`,
+            isFresh: isKeys,
+          };
     }
     if (isPropertyAccessExpression(node.expression) && isIdentifier(node.expression.name)) {
       const method = node.expression.name.text;
+      if (method === "reduce" && node.arguments.length === 2) {
+        const receiver =
+          compileIterator(node.expression.expression, scope) ??
+          compileExpression(node.expression.expression, scope);
+        const initial = compileExpression(node.arguments[1], scope);
+        const callbackNode = node.arguments[0];
+        if (
+          receiver === undefined ||
+          initial === undefined ||
+          !isArrowFunction(callbackNode) ||
+          callbackNode.parameters.length > 3 ||
+          callbackNode.parameters.some(
+            (parameter) =>
+              !isIdentifier(parameter.name) ||
+              parameter.initializer !== undefined ||
+              parameter.dotDotDotToken !== undefined,
+          ) ||
+          (ts.getModifiers(callbackNode) ?? []).length > 0
+        ) {
+          return undefined;
+        }
+        const params = [fresh("p"), fresh("p"), fresh("p")];
+        const locals = new Map(scope.locals);
+        for (const [index, parameter] of callbackNode.parameters.entries()) {
+          locals.set(getIdentifierText(parameter.name), params[index]);
+        }
+        const inner: Scope = { ...scope, locals, onContinue: undefined };
+        const reduceState = { isPure: true, isFresh: true };
+        const body = isBlock(callbackNode.body)
+          ? (() => {
+              const compiledBody = compileStatements(
+                callbackNode.body.statements,
+                inner,
+                (mName, wName) => result(mName, wName, "Undefined"),
+                reduceState,
+              );
+              return compiledBody === undefined
+                ? undefined
+                : { text: `LValue(${compiledBody})`, isFresh: false };
+            })()
+          : compileExpression(callbackNode.body, inner);
+        return body === undefined || !reduceState.isPure
+          ? undefined
+          : {
+              text: `LReduce(${receiver.text}, ${initial.text}, LAMBDA ${params.join(", ")} : ${body.text})`,
+              isFresh: false,
+            };
+      }
       if (SET_METHODS.has(method) && node.arguments.length === 1) {
         const receiver = compileExpression(node.expression.expression, scope);
         const other = compileExpression(node.arguments[0], scope);
@@ -748,6 +806,13 @@ export const getNativeFunctions = (
         continue;
       }
       const name = property.name;
+      if (isPropertyAssignment(property) && isComputedPropertyName(name)) {
+        const keyExpr = compileExpression(name.expression, scope);
+        const value = compileExpression(property.initializer, scope);
+        if (keyExpr === undefined || value === undefined) return undefined;
+        text = `LAssign(${text}, ${keyExpr.text}, ${value.isFresh || isBorrowed ? value.text : `LOwn(${value.text})`})`;
+        continue;
+      }
       const key =
         name !== undefined && (isIdentifier(name) || isStringLiteral(name)) ? name.text : undefined;
       if (key === undefined || key === "__proto__" || isIndexKey(key)) return undefined;
@@ -800,16 +865,28 @@ export const getNativeFunctions = (
           : undefined;
       if (field !== undefined) return { text: field, isFresh: false };
       const object = compileExpression(node.expression, scope);
-      return node.questionDotToken !== undefined || !isIdentifier(node.name) || object === undefined
-        ? undefined
-        : { text: `LGet(${object.text}, ${getUnitsOf(node.name.text)})`, isFresh: false };
+      if (!isIdentifier(node.name) || object === undefined) return undefined;
+      if (node.questionDotToken !== undefined) {
+        const target = fresh("q");
+        return {
+          text: `(LET ${target} == ${object.text} IN IF ${target}.type = "bail" THEN LBail ELSE IF ${target}.type \\in {"undefined", "null"} THEN Undefined ELSE LGet(${target}, ${getUnitsOf(node.name.text)}))`,
+          isFresh: false,
+        };
+      }
+      return { text: `LGet(${object.text}, ${getUnitsOf(node.name.text)})`, isFresh: false };
     }
     if (isElementAccessExpression(node)) {
       const object = compileExpression(node.expression, scope);
       const key = compileExpression(node.argumentExpression, scope);
-      return node.questionDotToken !== undefined || object === undefined || key === undefined
-        ? undefined
-        : { text: `LIndex(${object.text}, ${key.text})`, isFresh: false };
+      if (object === undefined || key === undefined) return undefined;
+      if (node.questionDotToken !== undefined) {
+        const target = fresh("q");
+        return {
+          text: `(LET ${target} == ${object.text} IN IF ${target}.type = "bail" THEN LBail ELSE IF ${target}.type \\in {"undefined", "null"} THEN Undefined ELSE LIndex(${target}, ${key.text}))`,
+          isFresh: false,
+        };
+      }
+      return { text: `LIndex(${object.text}, ${key.text})`, isFresh: false };
     }
     if (isPrefixUnaryExpression(node)) {
       const operand = compileExpression(node.operand, scope);
@@ -1075,6 +1152,119 @@ export const getNativeFunctions = (
     const next: Rest = (mName, wName) =>
       compileStatements(after, { ...scope, m: mName, w: wName }, rest, state);
     if (isEmptyStatement(statement)) return next(scope.m, scope.w);
+    if (isContinueStatement(statement)) {
+      return statement.label === undefined ? scope.onContinue : undefined;
+    }
+    if (isForOfStatement(statement)) {
+      if (statement.awaitModifier !== undefined || !isVariableDeclarationList(statement.initializer)) {
+        return undefined;
+      }
+      const declarations = statement.initializer.declarations;
+      if (
+        (statement.initializer.flags & NF.BlockScoped) === 0 ||
+        declarations.length !== 1 ||
+        !isIdentifier(declarations[0].name) ||
+        declarations[0].initializer !== undefined
+      ) {
+        return undefined;
+      }
+      const itemText = declarations[0].name.text;
+      const iterable =
+        compileIterator(statement.expression, scope) ??
+        compileExpression(statement.expression, scope);
+      if (iterable === undefined) return undefined;
+      const itemParam = fresh("p");
+      const loopLocals = new Map(scope.locals);
+      loopLocals.set(itemText, itemParam);
+      const loopState: Purity = { isPure: true, isFresh: true };
+      const loopBody = compileStatements(
+        [statement.statement],
+        { ...scope, locals: loopLocals, onContinue: '[type |-> "continue"]' },
+        () => '[type |-> "next"]',
+        loopState,
+      );
+      if (loopBody === undefined || !loopState.isPure) return undefined;
+      if (!loopState.isFresh) state.isFresh = false;
+      const tail = next(scope.m, scope.w);
+      if (tail === undefined) return undefined;
+      const loopVar = fresh("lp");
+      return `LET ${loopVar} == LForOf(${iterable.text}, LAMBDA ${itemParam} : ${loopBody})\n  IN IF ${loopVar}.type = "bail" THEN LBail ELSE IF ${loopVar}.type = "ok" THEN ${result(scope.m, scope.w, `${loopVar}.v`)} ELSE\n  ${tail}`;
+    }
+    if (isForStatement(statement)) {
+      const initializer = statement.initializer;
+      const condition = statement.condition;
+      const incrementor = statement.incrementor;
+      if (
+        initializer === undefined ||
+        !isVariableDeclarationList(initializer) ||
+        (initializer.flags & NF.BlockScoped) === 0 ||
+        initializer.declarations.length !== 1 ||
+        !isIdentifier(initializer.declarations[0].name) ||
+        initializer.declarations[0].initializer === undefined ||
+        condition === undefined ||
+        !isBinaryExpression(condition) ||
+        incrementor === undefined
+      ) {
+        return undefined;
+      }
+      const indexText = initializer.declarations[0].name.text;
+      const operatorKind = condition.operatorToken.kind;
+      const isInclusive = operatorKind === SK.LessThanEqualsToken;
+      if (
+        (operatorKind !== SK.LessThanToken && !isInclusive) ||
+        !isIdentifier(condition.left) ||
+        condition.left.text !== indexText
+      ) {
+        return undefined;
+      }
+      const step = (() => {
+        if (
+          (isPostfixUnaryExpression(incrementor) || isPrefixUnaryExpression(incrementor)) &&
+          incrementor.operator === SK.PlusPlusToken &&
+          isIdentifier(incrementor.operand) &&
+          incrementor.operand.text === indexText
+        ) {
+          return 1;
+        }
+        if (
+          isBinaryExpression(incrementor) &&
+          incrementor.operatorToken.kind === SK.PlusEqualsToken &&
+          isIdentifier(incrementor.left) &&
+          incrementor.left.text === indexText &&
+          isNumericLiteral(incrementor.right)
+        ) {
+          const amount = Number(incrementor.right.text);
+          return Number.isInteger(amount) && amount > 0 && amount < PLAIN_LIMIT
+            ? amount
+            : undefined;
+        }
+        return undefined;
+      })();
+      if (step === undefined) return undefined;
+      const referencesIndex = (innerNode: ts.Node): boolean =>
+        (isIdentifier(innerNode) && innerNode.text === indexText && !isNameOnly(innerNode)) ||
+        (forEachChild(innerNode, referencesIndex) ?? false);
+      if (referencesIndex(condition.right)) return undefined;
+      const startExpr = compileExpression(initializer.declarations[0].initializer, scope);
+      const boundExpr = compileExpression(condition.right, scope);
+      if (startExpr === undefined || boundExpr === undefined) return undefined;
+      const indexParam = fresh("p");
+      const loopLocals = new Map(scope.locals);
+      loopLocals.set(indexText, indexParam);
+      const loopState: Purity = { isPure: true, isFresh: true };
+      const loopBody = compileStatements(
+        [statement.statement],
+        { ...scope, locals: loopLocals, onContinue: '[type |-> "continue"]' },
+        () => '[type |-> "next"]',
+        loopState,
+      );
+      if (loopBody === undefined || !loopState.isPure) return undefined;
+      if (!loopState.isFresh) state.isFresh = false;
+      const tail = next(scope.m, scope.w);
+      if (tail === undefined) return undefined;
+      const loopVar = fresh("lp");
+      return `LET ${loopVar} == LForRange(${startExpr.text}, ${boundExpr.text}, ${step}, ${isInclusive ? "TRUE" : "FALSE"}, LAMBDA ${indexParam} : ${loopBody})\n  IN IF ${loopVar}.type = "bail" THEN LBail ELSE IF ${loopVar}.type = "ok" THEN ${result(scope.m, scope.w, `${loopVar}.v`)} ELSE\n  ${tail}`;
+    }
     if (isReturnStatement(statement)) {
       const value =
         statement.expression === undefined
@@ -1215,6 +1405,23 @@ export const getNativeFunctions = (
           `LET ${key} == ${path.keys.at(-1)} IN [c |-> LAssign(${object}, ${key}, ${operator === undefined ? owned : `LArith("${operator}", LIndex(${object}, ${key}), ${value.text})`}), v |-> Undefined]`,
         (mName) => written(mName),
       );
+    }
+    if (isDeleteExpression(node)) {
+      const target = node.expression;
+      const path =
+        isPropertyAccessExpression(target) || isElementAccessExpression(target)
+          ? getPath(target, scope)
+          : undefined;
+      if (path !== undefined && path.keys.length > 0) {
+        const key = fresh("k");
+        return updatePath(
+          { root: path.root, keys: path.keys.slice(0, -1) },
+          scope,
+          (object) => `LET ${key} == ${path.keys.at(-1)} IN LDelete(${object}, ${key})`,
+          (mName) => written(mName),
+        );
+      }
+      return undefined;
     }
     if (isPrefixUnaryExpression(node) || isPostfixUnaryExpression(node)) {
       const delta =
